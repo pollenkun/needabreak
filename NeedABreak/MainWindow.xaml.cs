@@ -138,6 +138,8 @@ namespace NeedABreak
         private CancellationTokenSource _cancellationTokenSource = new CancellationTokenSource();
         private bool _imminentLocking = false;
 
+        internal CancellationToken LockCancellationToken => _cancellationTokenSource.Token;
+
         public async Task StartLockWorkStationAsync()
         {
             _imminentLocking = true;
@@ -172,6 +174,18 @@ namespace NeedABreak
             Hide();
             SessionLock.LockSession();
             _imminentLocking = false;
+        }
+
+        internal void DismissBreakReminder()
+        {
+            uxTaskbarIcon.CloseBalloon();
+            CancelPendingLock();
+        }
+
+        private void CancelPendingLock()
+        {
+            using var previous = Interlocked.Exchange(ref _cancellationTokenSource, new CancellationTokenSource());
+            previous.Cancel();
         }
 
         public void ShowCustomBalloon()
@@ -301,19 +315,19 @@ namespace NeedABreak
 
         private void ReporterButton_Click(object sender, RoutedEventArgs e)
         {
-            Interlocked.Exchange(ref _cancellationTokenSource, new CancellationTokenSource()).Cancel();
+            CancelPendingLock();
             App.ShiftCountdown();
         }
 
         private void CancelButton_Click(object sender, RoutedEventArgs e)
         {
-            Interlocked.Exchange(ref _cancellationTokenSource, new CancellationTokenSource()).Cancel();
+            CancelPendingLock();
             App.ResetCountdown();
         }
 
         private void LockButton_Click(object sender, RoutedEventArgs e)
         {
-            Interlocked.Exchange(ref _cancellationTokenSource, new CancellationTokenSource()).Cancel();
+            CancelPendingLock();
             SessionLock.LockSession();
         }
 

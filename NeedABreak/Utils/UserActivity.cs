@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Runtime.InteropServices;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace NeedABreak.Utils
@@ -51,14 +52,14 @@ namespace NeedABreak.Utils
             }
         }
 
-        public async Task WaitForUserToBeIdleAsync()
+        public async Task WaitForUserToBeIdleAsync(CancellationToken cancellationToken = default)
         {
             TimeSpan inactiveTime = GetInactiveTime();
 
             while (inactiveTime < _idleTime
                 || AMouseButtonIsPressed())
             {
-                await Task.Delay(1000);
+                await Task.Delay(1000, cancellationToken);
                 inactiveTime = GetInactiveTime();
             }
         }

@@ -17,6 +17,7 @@
     along with this program.  If not, see <https://www.gnu.org/licenses/>.
 */
 using log4net;
+using Microsoft.Win32;
 using NeedABreak.Properties;
 using NeedABreak.Utils;
 using System;
@@ -25,6 +26,7 @@ using System.Runtime.CompilerServices;
 using System.Threading.Tasks;
 using System.Timers;
 using System.Windows;
+using System.Windows.Threading;
 
 [assembly:InternalsVisibleTo("NeedABreakTests")]
 namespace NeedABreak
@@ -34,12 +36,15 @@ namespace NeedABreak
     /// </summary>
     public partial class App : Application
     {
-        private static DateTime _startCountdown;
+        private static readonly SessionClock _clock;
 #if !DEBUG
         private static System.Threading.Mutex mutex; 
 #endif
         public static int Delay { get; set; } = Settings.Delay;
-        private static Timer _timer = Delay > 120 ? new Timer(60000) : new Timer(10000);
+        private static readonly DispatcherTimer _timer = new DispatcherTimer
+        {
+            Interval = TimeSpan.FromSeconds(Delay > 120 ? 60 : 10)
+        };
 #if DEBUG
         private static Timer _debugTimer = new Timer(1000);
 #endif
@@ -53,11 +58,6 @@ namespace NeedABreak
 
         // hack: Timer to workaround an issue on Windows 11 (PreviewOpenTooltip event not raised) : https://github.com/hardcodet/wpf-notifyicon/issues/65
         private static Timer _updateToolTipTimer;
-
-        // store dayStart to enable reset of today's screen time in the event of the user not shutting down its computer every day
-        private static DateTime _dayStart;
-        private static TimeSpan _cumulativeScreenTime;
-        private static DateTime _startShowingScreen;
 
         public static ILog Logger { get; private set; }
 
@@ -73,33 +73,27 @@ namespace NeedABreak
 #if DEBUG
             Logger.Debug($"User settings path = {ConfigurationManager.OpenExeConfiguration(ConfigurationUserLevel.PerUserRoamingAndLocal).FilePath}");
 #endif
-            TimeSpan interruptionDuration = DateTime.Now - Settings.ExitTime;
+            var now = DateTime.Now;
+            TimeSpan interruptionDuration = now - Settings.ExitTime;
+            TimeSpan screenTime = TimeSpan.Zero;
 
-            if (Settings.DayStart == DateTime.Today)
+            if (Settings.DayStart == now.Date)
             {
-                _cumulativeScreenTime = Settings.TodayScreenTime;
+                screenTime = Settings.TodayScreenTime;
 
                 if (interruptionDuration.TotalMinutes < 5)
                 {
                     // If the interruption was less than 5 minutes it is considered screen time (no break)
-                    _cumulativeScreenTime += interruptionDuration;
+                    screenTime += interruptionDuration;
                 }
             }
 
-            _dayStart = DateTime.Today;
-            _startShowingScreen = DateTime.Now;
-
+            _clock = new SessionClock(now, screenTime);
             if (interruptionDuration.TotalMinutes < 5)
             {
                 // Restore countdown when interruption was less than five minutes
-                _startCountdown = Settings.StartCountDown;
+                _clock.CountdownStart = Settings.StartCountDown;
             }
-            else
-            {
-                // Countdown starts now
-                _startCountdown = DateTime.Now;
-            }
-
         }
 
         private static void ConfigureLog4Net()
@@ -123,7 +117,7 @@ namespace NeedABreak
 #endif
             InitializeComponent();
 
-            _timer.Elapsed += Timer_Elapsed;
+            _timer.Tick += Timer_Tick;
 #if DEBUG
             _debugTimer.Elapsed += _debugTimer_Elapsed;
             _debugTimer.Start();
@@ -134,7 +128,8 @@ namespace NeedABreak
             _updateToolTipTimer.Start();
 
             StartTimer();
-            Microsoft.Win32.SystemEvents.SessionSwitch += SystemEvents_SessionSwitch;
+            SystemEvents.SessionSwitch += SystemEvents_SessionSwitch;
+            SystemEvents.PowerModeChanged += SystemEvents_PowerModeChanged;
 
             Exit += App_Exit;
 
@@ -143,11 +138,17 @@ namespace NeedABreak
 
         private void App_Exit(object sender, ExitEventArgs e)
         {
+            SystemEvents.SessionSwitch -= SystemEvents_SessionSwitch;
+            SystemEvents.PowerModeChanged -= SystemEvents_PowerModeChanged;
+            StopTimer();
+            _updateToolTipTimer.Stop();
+
             // Store today screen time to restore it when app is launched
-            Settings.TodayScreenTime = GetTodayScreenTime();
-            Settings.DayStart = _dayStart;
-            Settings.ExitTime = DateTime.Now;
-            Settings.StartCountDown = _startCountdown;
+            var now = DateTime.Now;
+            Settings.TodayScreenTime = _clock.GetTodayScreenTime(now);
+            Settings.DayStart = now.Date;
+            Settings.ExitTime = now;
+            Settings.StartCountDown = _clock.CountdownStart;
             Settings.Save();
         }
 
@@ -167,7 +168,7 @@ namespace NeedABreak
         }
 #endif
 
-        private async void Timer_Elapsed(object sender, ElapsedEventArgs e)
+        private async void Timer_Tick(object sender, EventArgs e)
         {
             if (IsSuspended && SuspensionCause == SuspensionCause.Manual)
             {
@@ -213,7 +214,7 @@ namespace NeedABreak
             }
             else if (minutesLeft <= 1)
             {
-                await TimesAlmostUp();
+                GetMainWindow().ShowCustomBalloon();
             }
         }
 
@@ -222,15 +223,29 @@ namespace NeedABreak
             // stop timer to avoid reintrance in case user stay active for more than 60 seconds
             StopTimer();
 
-            await Current.Dispatcher.Invoke(async () =>
+            var window = GetMainWindow();
+            var token = window.LockCancellationToken;
+            var start = _clock.CountdownStart;
+            try
             {
-                await WaitForUserToBeIdleAsync();
+                await new UserActivity().WaitForUserToBeIdleAsync(token);
+                token.ThrowIfCancellationRequested();
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                // Sleep or lock interrupted the wait. The next session owns its timer.
+                return;
+            }
 
-                var mainWindow = GetMainWindow();
-                await mainWindow.StartLockWorkStationAsync();
-            });
+            if (!IsSuspended && _clock.CountdownStart == start)
+            {
+                await window.StartLockWorkStationAsync();
+            }
 
-            StartTimer();
+            if (_clock.IsActive)
+            {
+                StartTimer();
+            }
         }
 
         private static void StartTimer()
@@ -243,31 +258,9 @@ namespace NeedABreak
             _timer.Stop();
         }
 
-        /// <summary>
-        /// Wait for user to be idle in order to avoid annoying him.
-        /// </summary>
-        /// <returns></returns>
-        private static Task WaitForUserToBeIdleAsync()
-        {
-            var userActivity = new UserActivity();
-
-            return userActivity.WaitForUserToBeIdleAsync();
-        }
-
-        private static async Task TimesAlmostUp()
-        {
-            await Current.Dispatcher.InvokeAsync(() =>
-            {
-                var mainWindow = GetMainWindow();
-                mainWindow.ShowCustomBalloon();
-            });
-        }
-
         public static double GetMinutesLeft()
         {
-            var minutesElapsed = (DateTime.Now - _startCountdown).TotalMinutes;
-            var minutesLeft = Delay / 60 - minutesElapsed;
-            return minutesLeft;
+            return _clock.GetMinutesLeft(DateTime.Now, Delay);
         }
 
         private static MainWindow GetMainWindow()
@@ -275,44 +268,59 @@ namespace NeedABreak
             return Current.MainWindow as MainWindow;
         }
 
-        private static void SystemEvents_SessionSwitch(object sender, Microsoft.Win32.SessionSwitchEventArgs e)
+        private void SystemEvents_PowerModeChanged(object sender, PowerModeChangedEventArgs e)
         {
-            if (e.Reason == Microsoft.Win32.SessionSwitchReason.SessionUnlock)
+            if (e.Mode is PowerModes.Suspend or PowerModes.Resume)
             {
-                Logger.Debug("SessionUnlock");
-
-                Current.Dispatcher.BeginInvoke(() =>
+                Dispatcher.Invoke(() =>
                 {
-                    var mainWindow = GetMainWindow();
-                    mainWindow.OnSessionUnlock();
+                    _clock.SetSleeping(e.Mode == PowerModes.Suspend, DateTime.Now);
+                    UpdateSessionTimers();
                 });
+            }
+        }
 
-                if (!IsSuspended)
+        private void SystemEvents_SessionSwitch(object sender, SessionSwitchEventArgs e)
+        {
+            if (e.Reason is SessionSwitchReason.SessionLock or SessionSwitchReason.SessionUnlock)
+            {
+                Dispatcher.Invoke(() =>
                 {
-                    ResetCountdown();
-                }
+                    Logger.Debug(e.Reason);
+                    bool locked = e.Reason == SessionSwitchReason.SessionLock;
+                    _clock.SetLocked(locked, DateTime.Now, IsSuspended);
+                    UpdateSessionTimers();
+                    if (!locked)
+                    {
+                        GetMainWindow()?.OnSessionUnlock();
+                    }
+                });
+            }
+        }
 
+        private static void UpdateSessionTimers()
+        {
+            GetMainWindow()?.DismissBreakReminder();
+            if (_clock.IsActive)
+            {
                 StartTimer();
                 _updateToolTipTimer.Start();
-                _startShowingScreen = DateTime.Now;
             }
-            else if (e.Reason == Microsoft.Win32.SessionSwitchReason.SessionLock)
+            else
             {
-                Logger.Debug("SessionLock");
                 StopTimer();
                 _updateToolTipTimer.Stop();
-                _cumulativeScreenTime += DateTime.Now - _startShowingScreen;
             }
         }
 
         internal static void ResetCountdown()
         {
-            _startCountdown = DateTime.Now;
+            _clock.CountdownStart = DateTime.Now;
         }
 
         internal static void ShiftCountdown()
         {
-            _startCountdown += TimeSpan.FromMinutes(Delay / 1080d);       // time skew proportional to Delay. For a 90 minutes delay it gives 5 minutes time skew which delay lock time to 5 minutes (Delay modification is forbidden)
+            _clock.CountdownStart += TimeSpan.FromMinutes(Delay / 1080d);       // time skew proportional to Delay. For a 90 minutes delay it gives 5 minutes time skew which delay lock time to 5 minutes (Delay modification is forbidden)
         }
 
         internal static void Suspend(SuspensionCause suspensionCause = SuspensionCause.Manual)
@@ -340,15 +348,7 @@ namespace NeedABreak
 
         public static TimeSpan GetTodayScreenTime()
         {
-            if (_dayStart != DateTime.Today)
-            {
-                // day changed, reset today's screen time
-                _dayStart = DateTime.Today;
-                _cumulativeScreenTime = TimeSpan.Zero;
-                _startShowingScreen = DateTime.Now;
-            }
-
-            return _cumulativeScreenTime + (DateTime.Now - _startShowingScreen);
+            return _clock.GetTodayScreenTime(DateTime.Now);
         }
     }
 }
