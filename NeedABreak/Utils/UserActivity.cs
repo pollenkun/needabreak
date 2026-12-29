@@ -52,7 +52,12 @@ namespace NeedABreak.Utils
             }
         }
 
-        public async Task WaitForUserToBeIdleAsync(CancellationToken cancellationToken = default)
+        public Task WaitForUserToBeIdleAsync()
+        {
+            return WaitForUserToBeIdleAsync(CancellationToken.None);
+        }
+
+        public async Task WaitForUserToBeIdleAsync(CancellationToken cancellationToken)
         {
             TimeSpan inactiveTime = GetInactiveTime();
 
