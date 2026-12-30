@@ -419,5 +419,10 @@ namespace NeedABreak
         {
             await App.TimesUp();
         }
+
+        private void ShowCustomBalloon_Click(object sender, RoutedEventArgs e)
+        {
+            (App.Current.MainWindow as MainWindow).ShowCustomBalloon();
+        }
     }
 }

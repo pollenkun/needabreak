@@ -135,6 +135,9 @@
                     <MenuItem Click="TimesUp_Click"
                               Header="Times up"
                               Visibility="{Binding IsDebug, Converter={StaticResource BooleanToVisibilityConverter}, Mode=OneWay}" />
+                    <MenuItem Click="ShowCustomBalloon_Click"
+                              Header="Show Custom Balloon"
+                              Visibility="{Binding IsDebug, Converter={StaticResource BooleanToVisibilityConverter}, Mode=OneWay}" />
                 </ContextMenu>
             </tb:TaskbarIcon.ContextMenu>
         </tb:TaskbarIcon>
